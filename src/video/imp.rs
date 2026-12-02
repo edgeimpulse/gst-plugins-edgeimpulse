@@ -208,7 +208,7 @@ use gstreamer::subclass::prelude::*;
 use gstreamer_base::subclass::prelude::*;
 use gstreamer_base::subclass::BaseTransformMode;
 use gstreamer_video as gst_video;
-use gstreamer_video::{VideoFormat, VideoInfo};
+use gstreamer_video::{VideoFormat, VideoFrameRef, VideoInfo};
 use image::{ImageBuffer, RgbImage};
 use once_cell::sync::Lazy;
 use std::sync::Mutex;
@@ -246,6 +246,9 @@ pub struct VideoState {
     /// Format of the input frames
     pub format: Option<VideoFormat>,
 
+    /// Negotiated layout of the input and output frames
+    pub video_info: Option<(VideoInfo, VideoInfo)>,
+
     /// Resize mode setting (auto or explicit) used to fit input frames to the model input size
     pub resize_mode_setting: ResizeModeSetting,
 
@@ -261,6 +264,7 @@ impl Default for VideoState {
             width: None,
             height: None,
             format: None,
+            video_info: None,
             resize_mode_setting: ResizeModeSetting::default(),
             #[cfg(feature = "ffi")]
             debug_enabled: false,
@@ -563,6 +567,39 @@ pub struct EdgeImpulseVideoInfer {
     state: Mutex<VideoState>,
 }
 
+impl EdgeImpulseVideoInfer {
+    /// Copy the input frame into the output buffer.
+    ///
+    /// The output buffer comes from the pool negotiated downstream, which can
+    /// lay a frame out differently from the input: in a buffer larger than
+    /// the frame, or with rows padded past the frame width and described by a
+    /// `VideoMeta`. Copy plane by plane and row by row, following each
+    /// buffer's own layout, instead of as one byte slice of equal length.
+    fn copy_frame(
+        &self,
+        inbuf: &gst::BufferRef,
+        outbuf: &mut gst::BufferRef,
+    ) -> Result<(), gst::FlowError> {
+        let Some((in_info, out_info)) = self.state.lock().unwrap().video_info.clone() else {
+            gst::error!(CAT, imp = self, "Received a buffer before caps");
+            return Err(gst::FlowError::NotNegotiated);
+        };
+
+        let input = VideoFrameRef::from_buffer_ref_readable(inbuf, &in_info).map_err(|_| {
+            gst::error!(CAT, imp = self, "Failed to map input frame");
+            gst::FlowError::Error
+        })?;
+        let mut out = VideoFrameRef::from_buffer_ref_writable(outbuf, &out_info).map_err(|_| {
+            gst::error!(CAT, imp = self, "Failed to map output frame");
+            gst::FlowError::Error
+        })?;
+        input.copy(&mut out).map_err(|_| {
+            gst::error!(CAT, imp = self, "Failed to copy frame to output");
+            gst::FlowError::Error
+        })
+    }
+}
+
 // This macro implements ObjectSubclassType and other required traits
 #[glib::object_subclass]
 impl ObjectSubclass for EdgeImpulseVideoInfer {
@@ -722,6 +759,10 @@ impl BaseTransformImpl for EdgeImpulseVideoInfer {
         inbuf: &gst::Buffer,
         outbuf: &mut gst::BufferRef,
     ) -> Result<gst::FlowSuccess, gst::FlowError> {
+        // Copy before taking the model out of the state, so a failed copy
+        // cannot drop it.
+        self.copy_frame(inbuf, outbuf)?;
+
         // Get all state values upfront to minimize mutex lock time
         let (width, height, format, resize_mode_setting, model) = {
             let mut state = self.state.lock().unwrap();
@@ -825,18 +866,6 @@ impl BaseTransformImpl for EdgeImpulseVideoInfer {
             gst::error!(CAT, imp = self, "Failed to map input buffer readable");
             gst::FlowError::Error
         })?;
-
-        // Map the output buffer for writing
-        let mut out_map = outbuf.map_writable().map_err(|_| {
-            gst::error!(CAT, imp = self, "Failed to map output buffer writable");
-            gst::FlowError::Error
-        })?;
-
-        // Copy the input buffer to the output buffer
-        out_map.copy_from_slice(&in_map);
-
-        // Drop output mapping but keep input mapping for inference
-        drop(out_map);
 
         if let Some(mut model) = model {
             gst::debug!(CAT, obj = self.obj(), "Model loaded, running inference");
@@ -1524,9 +1553,11 @@ impl BaseTransformImpl for EdgeImpulseVideoInfer {
 
         let mut state = self.state.lock().unwrap();
 
-        // Parse input caps
+        // Parse input and output caps
         let in_info = VideoInfo::from_caps(incaps)
             .map_err(|_| gst::loggable_error!(CAT, "Failed to parse input caps"))?;
+        let out_info = VideoInfo::from_caps(outcaps)
+            .map_err(|_| gst::loggable_error!(CAT, "Failed to parse output caps"))?;
 
         gst::info!(
             CAT,
@@ -1541,6 +1572,7 @@ impl BaseTransformImpl for EdgeImpulseVideoInfer {
         state.width = Some(in_info.width());
         state.height = Some(in_info.height());
         state.format = Some(in_info.format());
+        state.video_info = Some((in_info, out_info));
 
         Ok(())
     }
@@ -1674,5 +1706,223 @@ mod tests {
             scale_bounding_box(0, 0, 50, 50, &t, 100, 50),
             (25, 0, 50, 50)
         );
+    }
+
+    mod downstream_pool {
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        use gstreamer_app as gst_app;
+        use gstreamer_video as gst_video;
+        use gstreamer_video::prelude::*;
+
+        const ELEMENT: &str = "eitestvideoinfer";
+        const WIDTH: u32 = 4;
+        const HEIGHT: u32 = 2;
+        const FRAMES: u64 = 2;
+
+        fn init() {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| {
+                gst::init().unwrap();
+                gst::Element::register(
+                    None,
+                    ELEMENT,
+                    gst::Rank::NONE,
+                    crate::video::EdgeImpulseVideoInfer::static_type(),
+                )
+                .unwrap();
+            });
+        }
+
+        /// How the element after the inference element answers its
+        /// ALLOCATION query.
+        #[derive(Clone, Copy)]
+        enum Pool {
+            /// No pool: the inference element allocates its own buffers.
+            None,
+            /// Buffers four bytes per pixel long for an RGB frame, without a
+            /// `VideoMeta`, as reported in edgeimpulse/vis#267 (a 1920x1080
+            /// RGB frame in a 1920x1080x4 buffer behind a compositor).
+            Oversized,
+            /// Buffers whose rows are padded past the frame width, described
+            /// by a `VideoMeta`.
+            PaddedRows,
+        }
+
+        /// An RGB frame whose bytes differ from each other and from frame to
+        /// frame, so a misplaced row or a stale buffer shows up.
+        fn frame(index: u64) -> Vec<u8> {
+            (0..WIDTH * HEIGHT * 3)
+                .map(|i| (i as u64 + 1 + index * 64) as u8)
+                .collect()
+        }
+
+        fn downstream_pool(pool: Pool, caps: &gst::Caps) -> Option<(gst::BufferPool, u32)> {
+            let info = gst_video::VideoInfo::from_caps(caps).unwrap();
+            match pool {
+                Pool::None => None,
+                Pool::Oversized => {
+                    let size = info.width() * info.height() * 4;
+                    let pool = gst::BufferPool::new();
+                    let mut config = pool.config();
+                    config.set_params(Some(caps), size, 2, 0);
+                    pool.set_config(config).unwrap();
+                    Some((pool, size))
+                }
+                Pool::PaddedRows => {
+                    let pool = gst_video::VideoBufferPool::new();
+                    let mut config = pool.config();
+                    config.set_params(Some(caps), info.size() as u32, 2, 0);
+                    config.add_option(&gst_video::BUFFER_POOL_OPTION_VIDEO_META);
+                    config.add_option(&gst_video::BUFFER_POOL_OPTION_VIDEO_ALIGNMENT);
+                    config.set_video_alignment(&gst_video::VideoAlignment::new(
+                        0,
+                        0,
+                        0,
+                        4,
+                        &[0; gst_video::VIDEO_MAX_PLANES],
+                    ));
+                    pool.set_config(config).unwrap();
+                    let (_, size, _, _) = pool.config().params().unwrap();
+                    Some((pool.upcast(), size))
+                }
+            }
+        }
+
+        struct Run {
+            /// Each frame that reached the sink, row by row without padding.
+            frames: Vec<Vec<u8>>,
+            /// Stride of plane 0 of each frame that reached the sink.
+            strides: Vec<i32>,
+            errors: Vec<String>,
+        }
+
+        /// appsrc → videoinfer → appsink, where the appsink answers the
+        /// ALLOCATION query with `pool`. No model is loaded: the element still
+        /// copies each frame to its output buffer.
+        fn run(pool: Pool) -> Run {
+            init();
+            let pipeline = gst::parse::launch(&format!(
+                "appsrc name=src format=time \
+                 caps=video/x-raw,format=RGB,width={WIDTH},height={HEIGHT},framerate=10/1 \
+                 ! {ELEMENT} ! appsink name=out sync=false"
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let src = pipeline
+                .by_name("src")
+                .unwrap()
+                .downcast::<gst_app::AppSrc>()
+                .unwrap();
+            let out = pipeline
+                .by_name("out")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap();
+
+            out.static_pad("sink").unwrap().add_probe(
+                gst::PadProbeType::QUERY_DOWNSTREAM,
+                move |_pad, info| {
+                    let Some(query) = info.query_mut() else {
+                        return gst::PadProbeReturn::Ok;
+                    };
+                    let gst::QueryViewMut::Allocation(allocation) = query.view_mut() else {
+                        return gst::PadProbeReturn::Ok;
+                    };
+                    let caps = allocation.get().0.unwrap().to_owned();
+                    if let Some((pool, size)) = downstream_pool(pool, &caps) {
+                        allocation.add_allocation_pool(Some(&pool), size, 2, 0);
+                    }
+                    allocation.add_allocation_meta::<gst_video::VideoMeta>(None);
+                    gst::PadProbeReturn::Handled
+                },
+            );
+
+            pipeline.set_state(gst::State::Playing).unwrap();
+            for i in 0..FRAMES {
+                let mut buffer = gst::Buffer::from_mut_slice(frame(i));
+                buffer
+                    .get_mut()
+                    .unwrap()
+                    .set_pts(gst::ClockTime::from_mseconds(100 * (i + 1)));
+                // A failed push means the element stopped the stream; the bus
+                // carries the reason.
+                if src.push_buffer(buffer).is_err() {
+                    break;
+                }
+            }
+            let _ = src.end_of_stream();
+
+            let mut frames = Vec::new();
+            let mut strides = Vec::new();
+            while let Some(sample) = out.try_pull_sample(gst::ClockTime::from_seconds(5)) {
+                let info = gst_video::VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+                let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(
+                    sample.buffer().unwrap(),
+                    &info,
+                )
+                .unwrap();
+                let stride = frame.plane_stride()[0];
+                let data = frame.plane_data(0).unwrap();
+                let row = (WIDTH * 3) as usize;
+                let mut pixels = Vec::new();
+                for y in 0..HEIGHT as usize {
+                    let start = y * stride as usize;
+                    pixels.extend_from_slice(&data[start..start + row]);
+                }
+                frames.push(pixels);
+                strides.push(stride);
+            }
+
+            let bus = pipeline.bus().unwrap();
+            let mut errors = Vec::new();
+            while let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
+                if let gst::MessageView::Error(e) = msg.view() {
+                    errors.push(format!("{} ({:?})", e.error(), e.debug()));
+                }
+            }
+            pipeline.set_state(gst::State::Null).unwrap();
+            Run {
+                frames,
+                strides,
+                errors,
+            }
+        }
+
+        fn expected_frames() -> Vec<Vec<u8>> {
+            (0..FRAMES).map(frame).collect()
+        }
+
+        #[test]
+        fn copies_frames_into_its_own_buffers() {
+            let run = run(Pool::None);
+
+            assert!(run.errors.is_empty(), "{:?}", run.errors);
+            assert_eq!(run.frames, expected_frames());
+        }
+
+        #[test]
+        fn copies_frames_into_downstream_buffers_larger_than_the_frame() {
+            let run = run(Pool::Oversized);
+
+            assert!(run.errors.is_empty(), "{:?}", run.errors);
+            assert_eq!(run.frames, expected_frames());
+        }
+
+        #[test]
+        fn copies_frames_into_downstream_buffers_with_padded_rows() {
+            let run = run(Pool::PaddedRows);
+
+            assert!(run.errors.is_empty(), "{:?}", run.errors);
+            // The rows reached the sink padded, so the frames went through
+            // the downstream pool.
+            assert!(
+                run.strides.iter().all(|&s| s > (WIDTH * 3) as i32),
+                "strides {:?}",
+                run.strides
+            );
+            assert_eq!(run.frames, expected_frames());
+        }
     }
 }

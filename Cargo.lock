@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "edge-impulse-ffi-rs"
 version = "0.1.0"
-source = "git+https://github.com/edgeimpulse/edge-impulse-ffi-rs.git?rev=81ff65c#81ff65c15f15657c609fdbcc8788b5015648cac3"
+source = "git+https://github.com/edgeimpulse/edge-impulse-ffi-rs.git?rev=bc1c2ba#bc1c2ba917a8a787b1630adce0d3cf001a5ed9b7"
 dependencies = [
  "bindgen",
  "cc",
@@ -536,7 +536,7 @@ dependencies = [
 [[package]]
 name = "edge-impulse-runner"
 version = "2.0.0"
-source = "git+https://github.com/edgeimpulse/edge-impulse-runner-rs.git?rev=c4851b3#c4851b312deb2a2776743c8a6f73f12f38f8a34b"
+source = "git+https://github.com/edgeimpulse/edge-impulse-runner-rs.git?rev=1b90f60#1b90f60f63f17ba8e37adee2eaf8ca12d0ab1831"
 dependencies = [
  "edge-impulse-ffi-rs",
  "hex",
